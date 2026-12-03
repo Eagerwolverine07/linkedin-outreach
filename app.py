@@ -7,8 +7,9 @@ What this file does in plain English:
   3. Streams results back one profile at a time using Server-Sent Events (SSE)
      — each profile appears in the table as soon as its message is written,
        rather than waiting for the whole batch to finish
-  4. For each profile: runs the Tier 1 scrapers (atomus + supreme_coder) in parallel,
-     falls back to Tier 2 if both miss, then calls Groq to write the message
+  4. For each batch: scrapes every profile in one Bright Data request (if BRIGHTDATA_API_KEY
+     is set), sends any misses to the Apify scrapers as backup, then calls Groq to write
+     the message (using the person's recent posts when Bright Data returns them)
 
 Why FastAPI instead of Flask:
   Flask's synchronous request handler conflicts with asyncio.
@@ -40,6 +41,7 @@ except Exception:
 # Load API keys from the .env file
 load_dotenv()
 APIFY_TOKEN      = os.getenv("APIFY_TOKEN")
+BRIGHTDATA_API_KEY = os.getenv("BRIGHTDATA_API_KEY")   # primary scraper when set; Apify becomes the backup
 GROQ_API_KEY     = os.getenv("GROQ_API_KEY")
 NVIDIA_API_KEY   = os.getenv("NVIDIA_API_KEY")
 SUPABASE_URL     = os.getenv("SUPABASE_URL")       # e.g. https://xxxx.supabase.co
@@ -65,7 +67,8 @@ async def index():
 @app.get("/debug")
 async def debug():
     """Quick health check — tests Groq directly and reports status."""
-    result = {"groq_key_set": bool(GROQ_API_KEY), "groq_model": GROQ_MODEL, "apify_key_set": bool(APIFY_TOKEN), "apify_token_prefix": (APIFY_TOKEN or "")[:12]}
+    result = {"groq_key_set": bool(GROQ_API_KEY), "groq_model": GROQ_MODEL, "apify_key_set": bool(APIFY_TOKEN), "apify_token_prefix": (APIFY_TOKEN or "")[:12],
+              "brightdata_key_set": bool(BRIGHTDATA_API_KEY)}
     try:
         async with aiohttp.ClientSession() as s:
             async with s.post(
@@ -123,6 +126,20 @@ async def test_apify(actor: str = "first-penguin/linkedin-profile-scraper-monito
         result["traceback"] = traceback.format_exc()
     return result
 
+
+@app.get("/test-brightdata")
+async def test_brightdata(url: str = "https://www.linkedin.com/in/amber-sahu/"):
+    """Scrape one profile with Bright Data and show the raw + cleaned-up result."""
+    result = {"brightdata_key_set": bool(BRIGHTDATA_API_KEY), "url": url}
+    if not BRIGHTDATA_API_KEY:
+        result["error"] = "BRIGHTDATA_API_KEY is not set in Render's Environment settings"
+        return result
+    async with aiohttp.ClientSession() as s:
+        raw_by_key = await brightdata_scrape_batch(s, [url])
+        raw = raw_by_key.get(_profile_key(url))
+        result["raw_preview"] = json.dumps(raw)[:1500] if raw else None
+        result["normalized"] = normalize_brightdata(raw) if raw else None
+    return result
 
 
 
@@ -205,6 +222,94 @@ async def get_apify_results(session, run_id):
     except Exception as e:
         print(f"[Apify] run={run_id} fetch exception: {e}")
     return []
+
+
+# ─────────────────────────────────────────────
+# SECTION 2b: BRIGHT DATA HELPERS (primary scraper)
+# ─────────────────────────────────────────────
+# Bright Data's LinkedIn profile scraper takes a whole batch of URLs in one
+# request: start a "snapshot", wait until it is ready, then download it.
+# Every record carries the URL it was asked for, so results map back by URL.
+
+BRIGHTDATA_BASE       = "https://api.brightdata.com/datasets/v3"
+BRIGHTDATA_DATASET_ID = "gd_l1viktl72bvl7bjuj0"   # "LinkedIn people profiles"
+
+
+def _profile_key(url):
+    """'https://ar.linkedin.com/in/Sean-Merkle/?x=1' -> 'sean-merkle' so URLs match however they're written."""
+    u = (url or "").strip().lower().split("?")[0].split("#")[0].rstrip("/")
+    if "/in/" in u:
+        return u.split("/in/", 1)[1].split("/")[0]
+    return u
+
+
+async def brightdata_scrape_batch(session, urls, max_wait=240, poll_interval=5):
+    """
+    Scrapes a list of LinkedIn profile URLs in one Bright Data snapshot.
+    Returns {profile_key: raw_record}. Profiles that failed are simply missing.
+    """
+    if not BRIGHTDATA_API_KEY or not urls:
+        return {}
+    headers = {"Authorization": f"Bearer {BRIGHTDATA_API_KEY}", "Content-Type": "application/json"}
+    trigger_url = (f"{BRIGHTDATA_BASE}/trigger?dataset_id={BRIGHTDATA_DATASET_ID}"
+                   f"&format=json&include_errors=true")
+    try:
+        async with session.post(trigger_url, headers=headers, json=[{"url": u} for u in urls],
+                                timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                print(f"[BrightData] trigger failed status={resp.status} body={body[:300]}")
+                return {}
+            snapshot_id = json.loads(body).get("snapshot_id")
+    except Exception as e:
+        print(f"[BrightData] trigger exception: {e}")
+        return {}
+    if not snapshot_id:
+        print(f"[BrightData] no snapshot_id in response: {body[:300]}")
+        return {}
+    print(f"[BrightData] snapshot={snapshot_id} started for {len(urls)} profile(s)")
+
+    # Wait until the snapshot is ready (usually 30-90s, longer for big batches)
+    elapsed, status = 0, ""
+    while elapsed < max_wait:
+        await asyncio.sleep(poll_interval)
+        elapsed += poll_interval
+        try:
+            async with session.get(f"{BRIGHTDATA_BASE}/progress/{snapshot_id}", headers=headers,
+                                   timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status == 200:
+                    status = (await resp.json()).get("status", "")
+                    print(f"[BrightData] snapshot={snapshot_id} status={status} elapsed={elapsed}s")
+                    if status == "ready":
+                        break
+                    if status == "failed":
+                        return {}
+        except Exception as e:
+            print(f"[BrightData] poll error snapshot={snapshot_id}: {e}")
+    if status != "ready":
+        print(f"[BrightData] snapshot={snapshot_id} not ready after {max_wait}s")
+        return {}
+
+    try:
+        async with session.get(f"{BRIGHTDATA_BASE}/snapshot/{snapshot_id}?format=json", headers=headers,
+                               timeout=aiohttp.ClientTimeout(total=60)) as resp:
+            if resp.status != 200:
+                print(f"[BrightData] download failed status={resp.status} body={(await resp.text())[:300]}")
+                return {}
+            records = await resp.json()
+    except Exception as e:
+        print(f"[BrightData] download exception: {e}")
+        return {}
+
+    out = {}
+    for rec in records if isinstance(records, list) else []:
+        asked = (rec.get("input") or {}).get("url") or rec.get("input_url") or rec.get("url")
+        if rec.get("error") or not asked:
+            print(f"[BrightData] miss for {asked}: {str(rec.get('error') or rec.get('warning'))[:150]}")
+            continue
+        out[_profile_key(asked)] = rec
+    print(f"[BrightData] snapshot={snapshot_id} returned {len(out)}/{len(urls)} profile(s)")
+    return out
 
 
 # ─────────────────────────────────────────────
@@ -380,6 +485,55 @@ def normalize_first_penguin(raw):
         "experiences":     exps[:3],
         "current_company": cur_co or (exps[0]["company"] if exps else ""),
         "education":       [{"school": e.get("name", ""), "degree": ""} for e in (raw.get("education") or [])[:2]],
+    }
+
+
+def normalize_brightdata(raw):
+    """Bright Data 'LinkedIn people profiles' record -> the shared profile shape (plus recent posts)."""
+    if not raw or raw.get("error"):
+        return None
+    full  = (raw.get("name") or "").strip()
+    first = (raw.get("first_name") or "").strip() or (full.split()[0] if full else "")
+    last  = (raw.get("last_name") or "").strip() or " ".join(full.split()[1:])
+    if not first:
+        return None
+
+    exps = []
+    for e in raw.get("experience") or []:
+        company = e.get("company") or ""
+        inner = e.get("positions") or []
+        if inner:   # several roles grouped under one company
+            for p in inner:
+                exps.append({"title": p.get("title") or "", "company": company,
+                             "description": p.get("description") or ""})
+        else:
+            exps.append({"title": e.get("title") or "", "company": company,
+                         "description": e.get("description") or ""})
+
+    cur = raw.get("current_company")
+    cur_name = (cur.get("name") if isinstance(cur, dict) else cur) or raw.get("current_company_name") or ""
+    if cur_name and not exps:
+        exps.append({"title": raw.get("position") or "", "company": cur_name, "description": ""})
+
+    # The person's own recent posts give the best openers
+    posts = []
+    for a in raw.get("activity") or []:
+        if "shared this" in (a.get("interaction") or "").lower() and a.get("title"):
+            posts.append(a["title"].replace("...more", "").strip())
+    for p in raw.get("posts") or []:
+        if p.get("title"):
+            posts.append(p["title"].strip())
+
+    return {
+        "first_name":      first,
+        "last_name":       last,
+        "headline":        raw.get("position") or "",
+        "summary":         raw.get("about") or "",
+        "experiences":     exps[:3],
+        "current_company": cur_name or (exps[0]["company"] if exps else ""),
+        "education":       [{"school": e.get("title") or e.get("school") or "", "degree": e.get("degree") or ""}
+                            for e in (raw.get("education") or [])[:2]],
+        "recent_posts":    posts[:2],
     }
 
 
@@ -681,6 +835,10 @@ async def generate_message(session, profile, company_name, name_hint=None):
             f"Experience:{exp_text or ' none provided'}\n"
             f"Education:{edu_text or ' none provided'}"
         )
+        posts = profile.get("recent_posts") or []
+        if posts:
+            user_content += "\nTheir recent LinkedIn posts (a specific reference makes a strong opener):" + "".join(
+                f"\n  - {p[:250]}" for p in posts)
     else:
         first_name   = name_hint or "there"
         greeting = (f'Address them as "Hey {name_hint}".' if name_hint
@@ -1018,7 +1176,10 @@ async def _stream_pipeline(urls, company):
         """Formats a dict as an SSE data line."""
         return f"data: {json.dumps(obj)}\n\n"
 
-    BATCH_SIZE   = 4
+    # Bright Data takes a whole batch in one request, so batches can be bigger and need no cool-down.
+    # Apify-only mode keeps the old small batches and 45s waits.
+    BATCH_SIZE   = 10 if BRIGHTDATA_API_KEY else 4
+    BATCH_WAIT   = 5 if BRIGHTDATA_API_KEY else 45
     batches      = [urls[i:i+BATCH_SIZE] for i in range(0, len(urls), BATCH_SIZE)]
     sr_no           = 1
     seen_profiles   = {}   # profile fingerprint -> url, to catch one person returned for many URLs
@@ -1034,15 +1195,23 @@ async def _stream_pipeline(urls, company):
 
         for batch_index, batch in enumerate(batches):
 
-            yield sse({"event": "status", "message": f"Batch {batch_index+1}/{len(batches)}: scraping {len(batch)} profiles with Tier 1..."})
+            batch_profiles = {url: None for url in batch}  # url → profile or None
 
-            # ── Tier 1: fire scrapers in parallel for all profiles in batch ──
-            tier1_tasks  = [scrape_profile_tier1(session, url) for url in batch]
-            tier1_results = await asyncio.gather(*tier1_tasks)
+            # ── Bright Data first: one request for the whole batch ──
+            if BRIGHTDATA_API_KEY:
+                yield sse({"event": "status", "message": f"Batch {batch_index+1}/{len(batches)}: scraping {len(batch)} profiles with Bright Data..."})
+                raw_by_key = await brightdata_scrape_batch(session, batch)
+                for url in batch:
+                    batch_profiles[url] = normalize_brightdata(raw_by_key.get(_profile_key(url)))
 
-            batch_profiles = {}  # url → profile or None
-            for url, profile in zip(batch, tier1_results):
-                batch_profiles[url] = profile  # None if missed
+            # ── Apify backup (Tier 1) for anything Bright Data missed ──
+            pending = [u for u, p in batch_profiles.items() if p is None]
+            if pending and APIFY_TOKEN:
+                label = "Apify backup" if BRIGHTDATA_API_KEY else "Tier 1"
+                yield sse({"event": "status", "message": f"Batch {batch_index+1}/{len(batches)}: scraping {len(pending)} profile(s) with {label}..."})
+                tier1_results = await asyncio.gather(*[scrape_profile_tier1(session, u) for u in pending])
+                for url, profile in zip(pending, tier1_results):
+                    batch_profiles[url] = profile  # None if missed
 
             # ── Guard: the same person returned for different URLs means a scraper handed back
             #    a wrong/cached profile. Treat those as misses instead of using wrong data. ──
@@ -1062,7 +1231,7 @@ async def _stream_pipeline(urls, company):
             # ── Tier 2: for any profile Tier 1 missed ──
             _guard(batch_profiles)
             missed = [u for u, p in batch_profiles.items() if p is None]
-            if missed:
+            if missed and APIFY_TOKEN:
                 yield sse({"event": "status", "message": f"Tier 1 missed {len(missed)} profile(s), trying Tier 2..."})
                 # Run Tier 2 for all misses at once (was one-by-one: up to 5 actors x 60s
                 # per profile, which made a bad batch take 10+ minutes).
@@ -1103,7 +1272,9 @@ async def _stream_pipeline(urls, company):
                 # No profile data (every scraper missed) → nothing to classify. Don't ask the
                 # LLM about a blank title (it could answer "low" and the contact would be
                 # silently dropped); keep the contact with a company-angle message instead.
-                if profile:
+                # Same if a profile came back with no title or headline (Bright Data's public
+                # profiles sometimes only show the company).
+                if profile and (title or headline):
                     priority = await classify_priority(session, title, headline)
                 else:
                     priority = "medium"
@@ -1141,8 +1312,8 @@ async def _stream_pipeline(urls, company):
 
             # ── Wait between batches (skip after last) ──
             if batch_index < len(batches) - 1:
-                yield sse({"event": "status", "message": "Waiting 45 seconds before next batch..."})
-                await asyncio.sleep(45)
+                yield sse({"event": "status", "message": f"Waiting {BATCH_WAIT} seconds before next batch..."})
+                await asyncio.sleep(BATCH_WAIT)
 
     total        = sr_no - 1
     personalized = sum(1 for r in _run_results if r.get("personalized") == "Yes")
