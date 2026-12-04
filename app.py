@@ -1205,13 +1205,27 @@ async def _stream_pipeline(urls, company):
                     batch_profiles[url] = normalize_brightdata(raw_by_key.get(_profile_key(url)))
 
             # ── Apify backup (Tier 1) for anything Bright Data missed ──
-            pending = [u for u, p in batch_profiles.items() if p is None]
+            # Also send Bright Data profiles that came back with no job title (LinkedIn hides titles
+            # from public scrapers now) so Apify can fill the title in.
+            def _has_title(p):
+                return bool(p and (p.get("headline") or any(e.get("title") for e in p.get("experiences") or [])))
+            pending = [u for u, p in batch_profiles.items() if p is None or not _has_title(p)]
             if pending and APIFY_TOKEN:
                 label = "Apify backup" if BRIGHTDATA_API_KEY else "Tier 1"
                 yield sse({"event": "status", "message": f"Batch {batch_index+1}/{len(batches)}: scraping {len(pending)} profile(s) with {label}..."})
                 tier1_results = await asyncio.gather(*[scrape_profile_tier1(session, u) for u in pending])
-                for url, profile in zip(pending, tier1_results):
-                    batch_profiles[url] = profile  # None if missed
+                for url, extra in zip(pending, tier1_results):
+                    base = batch_profiles[url]
+                    if base is None:
+                        batch_profiles[url] = extra  # None if missed
+                    elif extra and (extra.get("first_name") or "").strip().lower() == (base.get("first_name") or "").strip().lower():
+                        # Same person: keep Bright Data's posts/summary/education, add Apify's title info
+                        for k in ("headline", "experiences", "current_company"):
+                            if extra.get(k):
+                                base[k] = extra[k]
+                        for k in ("summary", "education"):
+                            if not base.get(k) and extra.get(k):
+                                base[k] = extra[k]
 
             # ── Guard: the same person returned for different URLs means a scraper handed back
             #    a wrong/cached profile. Treat those as misses instead of using wrong data. ──
